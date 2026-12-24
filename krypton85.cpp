@@ -1,6 +1,8 @@
 // krypton85.cpp
-// 10 seconds of analogue TV static, then a C64-style screen "loading" from tape.
-// SDL2 + legacy (fixed-function) OpenGL. No other dependencies, no asset files.
+// 10 seconds of analogue TV static, then a C64-style screen "loading" from tape,
+// then a photo cube that spins until you quit.
+// SDL2 + legacy (fixed-function) OpenGL. No other dependencies.
+// Needs photo.bmp next to the program (any square 24-bit BMP will do).
 //
 // Linux:   g++ -O2 -std=c++11 krypton85.cpp -o krypton85 $(sdl2-config --cflags --libs) -lGL
 // macOS:   clang++ -O2 -std=c++11 krypton85.cpp -o krypton85 $(sdl2-config --cflags --libs) -framework OpenGL
@@ -15,8 +17,14 @@
 #include <SDL.h>
 #include <SDL_opengl.h>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
+
+#ifndef GL_GENERATE_MIPMAP          // OpenGL 1.4; missing from some old headers
+#define GL_GENERATE_MIPMAP 0x8191
+#endif
 
 // ---------------------------------------------------------------- settings
 static const char*  MESSAGE        = "LOAD KRYPTON 85";  // A-Z, 0-9, space, . , " :
@@ -24,6 +32,11 @@ static const double STATIC_SECONDS = 10.0;
 static const double TYPE_DELAY     = 0.6;    // pause before typing starts
 static const double TYPE_INTERVAL  = 0.09;   // seconds per typed character
 static const double TAPE_DELAY     = 0.8;    // pause between typing and tape
+static const double LOAD_SECONDS   = 12.0;   // tape loading time before the cube
+static const bool   TAPE_WITH_CUBE = false;  // true = stripes and noise never stop
+static const char*  PHOTO_FILE     = "photo.bmp";
+static const double SPIN_X_SECONDS = 12.0;   // time for one full turn on each axis
+static const double SPIN_Y_SECONDS = 8.0;
 static const float  VOLUME         = 0.20f;
 
 // ---------------------------------------------------------------- PAL C64 timing
@@ -216,11 +229,26 @@ static void staticFrame() {
 }
 
 // ---------------------------------------------------------------- C64 screen
-static void c64Frame(double t) {
+static int messageLength() {
     int len = 0;
     while (MESSAGE[len]) ++len;
-    const double tapeStart = TYPE_DELAY + len * TYPE_INTERVAL + TAPE_DELAY;
-    const bool   tapeOn    = t >= tapeStart;
+    return len;
+}
+
+static double tapeStartTime() {                // seconds after the static ends
+    return TYPE_DELAY + messageLength() * TYPE_INTERVAL + TAPE_DELAY;
+}
+
+// Seconds since the cube appeared; negative while it is still loading.
+static double cubeTime() {
+    return showTime - STATIC_SECONDS - tapeStartTime() - LOAD_SECONDS;
+}
+
+static void c64Frame(double t) {
+    const int  len    = messageLength();
+    const bool loaded = cubeTime() >= 0;
+    const bool tapeOn = t >= tapeStartTime() && (!loaded || TAPE_WITH_CUBE);
+    if (loaded && !tapeOn) tape.border = LIGHT_BLUE;
     const double step      = CPU_HZ / AUDIO_HZ;
 
     // Run one PAL frame. The beam paints 8 pixels per CPU cycle.
@@ -251,6 +279,8 @@ static void c64Frame(double t) {
         for (int x = 0; x < SCR_W; ++x)
             put(SCR_X + x, SCR_Y + y, PALETTE[BLUE]);
 
+    if (loaded) return;                        // the cube takes over from the text
+
     // Typed text, wrapped at 40 columns, starting on the second row.
     int typed = t < TYPE_DELAY ? 0 : int((t - TYPE_DELAY) / TYPE_INTERVAL) + 1;
     if (typed > len) typed = len;
@@ -273,8 +303,86 @@ static void advanceFrame() {
     showTime += FRAME_SECONDS;
 }
 
+// ---------------------------------------------------------------- photo cube
+static bool loadPhoto(GLuint tex) {
+    SDL_Surface* bmp = NULL;
+    if (char* base = SDL_GetBasePath()) {      // look beside the program first
+        bmp = SDL_LoadBMP((std::string(base) + PHOTO_FILE).c_str());
+        SDL_free(base);
+    }
+    if (!bmp) bmp = SDL_LoadBMP(PHOTO_FILE);   // then in the current folder
+    if (!bmp) return false;
+    SDL_Surface* rgba = SDL_ConvertSurfaceFormat(bmp, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_FreeSurface(bmp);
+    if (!rgba) return false;
+
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, rgba->w, rgba->h, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, rgba->pixels);
+    SDL_FreeSurface(rgba);
+    return true;
+}
+
+static void drawCube(GLuint photo, double t) {
+    // Corners run top-left, bottom-left, bottom-right, top-right as seen from outside.
+    static const float N[6][3] = {{0,0,1},{0,0,-1},{1,0,0},{-1,0,0},{0,1,0},{0,-1,0}};
+    static const float V[6][4][3] = {
+        {{-1, 1, 1},{-1,-1, 1},{ 1,-1, 1},{ 1, 1, 1}},   // front
+        {{ 1, 1,-1},{ 1,-1,-1},{-1,-1,-1},{-1, 1,-1}},   // back
+        {{ 1, 1, 1},{ 1,-1, 1},{ 1,-1,-1},{ 1, 1,-1}},   // right
+        {{-1, 1,-1},{-1,-1,-1},{-1,-1, 1},{-1, 1, 1}},   // left
+        {{-1, 1,-1},{-1, 1, 1},{ 1, 1, 1},{ 1, 1,-1}},   // top
+        {{-1,-1, 1},{-1,-1,-1},{ 1,-1,-1},{ 1,-1, 1}}    // bottom
+    };
+    static const float UV[4][2] = {{0,0},{0,1},{1,1},{1,0}};
+
+    // Sized so that even a corner-on cube stays inside the blue rectangle.
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glFrustum(-0.5733, 0.5733, -0.43, 0.43, 1.0, 20.0);
+    glMatrixMode(GL_MODELVIEW);  glLoadIdentity();
+
+    const float lightPos[4] = {0.4f, 0.6f, 1.0f, 0.0f};   // fixed, over the shoulder
+    const float ambient[4]  = {0.45f, 0.45f, 0.45f, 1.0f};
+    const float white[4]    = {1, 1, 1, 1};
+    glLightfv(GL_LIGHT0, GL_POSITION, lightPos);
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, white);
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambient);
+    glMaterialfv(GL_FRONT, GL_AMBIENT_AND_DIFFUSE, white);
+
+    // fmod keeps the angles small, so it stays smooth however long it runs.
+    glTranslatef(0, 0, -6);
+    glRotatef(float(std::fmod(t, SPIN_X_SECONDS) / SPIN_X_SECONDS * 360.0), 1, 0, 0);
+    glRotatef(float(std::fmod(t, SPIN_Y_SECONDS) / SPIN_Y_SECONDS * 360.0), 0, 1, 0);
+
+    // A cube is convex, so hiding back faces is enough; no depth buffer needed.
+    glDisable(GL_BLEND);
+    glEnable(GL_CULL_FACE);
+    glEnable(GL_LIGHTING);
+    glEnable(GL_LIGHT0);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, photo);
+    glBegin(GL_QUADS);
+    for (int f = 0; f < 6; ++f) {
+        glNormal3fv(N[f]);
+        for (int i = 0; i < 4; ++i) { glTexCoord2fv(UV[i]); glVertex3fv(V[f][i]); }
+    }
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_CULL_FACE);
+}
+
 // ---------------------------------------------------------------- drawing
-static void draw(SDL_Window* win, GLuint tex) {
+static void pictureProjection() {
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glOrtho(0, W, H, 0, -1, 1);
+    glMatrixMode(GL_MODELVIEW);  glLoadIdentity();
+}
+
+static void draw(SDL_Window* win, GLuint tex, GLuint photo) {
     int ww, wh;
     SDL_GL_GetDrawableSize(win, &ww, &wh);
     glViewport(0, 0, ww, wh);
@@ -286,9 +394,7 @@ static void draw(SDL_Window* win, GLuint tex) {
     if (vw < 1 || vh < 1) return;
     glViewport((ww - vw) / 2, (wh - vh) / 2, vw, vh);
 
-    glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glOrtho(0, W, H, 0, -1, 1);
-    glMatrixMode(GL_MODELVIEW);  glLoadIdentity();
+    pictureProjection();
 
     // The picture.
     glDisable(GL_BLEND);
@@ -304,6 +410,11 @@ static void draw(SDL_Window* win, GLuint tex) {
         glTexCoord2f(0, v); glVertex2f(0, H);
     glEnd();
     glDisable(GL_TEXTURE_2D);
+
+    if (cubeTime() >= 0) {                     // under the scanlines, like the rest
+        drawCube(photo, cubeTime());
+        pictureProjection();
+    }
 
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -362,6 +473,12 @@ int main(int, char**) {
         std::vector<uint8_t> blank(TEX * TEX * 3, 0);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, TEX, TEX, 0, GL_RGB, GL_UNSIGNED_BYTE, blank.data());
     }
+
+    GLuint photo;
+    glGenTextures(1, &photo);
+    if (!loadPhoto(photo))
+        std::fprintf(stderr, "Could not load %s, the cube will be plain: %s\n",
+                     PHOTO_FILE, SDL_GetError());
 
     // Sound is optional: carry on silently if there is no audio device.
     SDL_AudioDeviceID dev = 0;
@@ -422,13 +539,14 @@ int main(int, char**) {
         }
         audio.clear();
 
-        draw(win, tex);
+        draw(win, tex, photo);
         SDL_GL_SwapWindow(win);
         SDL_Delay(1);                                          // be kind if vsync is off
     }
 
     if (dev) SDL_CloseAudioDevice(dev);
     glDeleteTextures(1, &tex);
+    glDeleteTextures(1, &photo);
     SDL_GL_DeleteContext(gl);
     SDL_DestroyWindow(win);
     SDL_Quit();
